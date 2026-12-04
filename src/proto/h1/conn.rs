@@ -59,6 +59,7 @@ where
                 h1_parser_config: ParserConfig::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                allowed_request_methods: None,
                 #[cfg(feature = "server")]
                 h1_header_read_timeout: None,
                 #[cfg(feature = "server")]
@@ -149,6 +150,12 @@ where
 
     pub(crate) fn set_http1_max_header_size(&mut self, val: usize) {
         self.state.h1_max_header_size = Some(val);
+    }
+
+    /// Limit incoming method parsing to these caller-provided values.
+    #[cfg(feature = "server")]
+    pub(crate) fn set_allowed_request_methods(&mut self, methods: Option<&'static [Method]>) {
+        self.state.allowed_request_methods = methods;
     }
 
     #[cfg(feature = "server")]
@@ -252,6 +259,7 @@ where
                 h1_parser_config: self.state.h1_parser_config.clone(),
                 h1_max_headers: self.state.h1_max_headers,
                 h1_max_header_size: self.state.h1_max_header_size,
+                allowed_request_methods: self.state.allowed_request_methods,
                 wipe_read_buffers: false,
                 preserve_header_case: self.state.preserve_header_case,
                 #[cfg(feature = "ffi")]
@@ -962,6 +970,7 @@ struct State {
     h1_parser_config: ParserConfig,
     h1_max_headers: Option<usize>,
     h1_max_header_size: Option<usize>,
+    allowed_request_methods: Option<&'static [Method]>,
     #[cfg(feature = "server")]
     h1_header_read_timeout: Option<Duration>,
     #[cfg(feature = "server")]

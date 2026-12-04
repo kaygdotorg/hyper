@@ -196,6 +196,7 @@ where
                     h1_parser_config: parse_ctx.h1_parser_config.clone(),
                     h1_max_headers: parse_ctx.h1_max_headers,
                     h1_max_header_size: parse_ctx.h1_max_header_size,
+                    allowed_request_methods: parse_ctx.allowed_request_methods,
                     wipe_read_buffers: self.read_buf.wipe,
                     preserve_header_case: parse_ctx.preserve_header_case,
                     #[cfg(feature = "ffi")]
@@ -740,6 +741,7 @@ mod tests {
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                allowed_request_methods: None,
                 wipe_read_buffers: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]

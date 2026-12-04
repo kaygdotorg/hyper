@@ -48,7 +48,7 @@ impl ReadBuffer {
 
     /// Erase the full allocation, including any logically consumed prefix.
     fn erase(&mut self) {
-        Vec::from(mem::take(&mut self.bytes)).zeroize();
+        drop(WipingBytes(Vec::from(mem::take(&mut self.bytes))));
     }
 }
 
@@ -134,7 +134,7 @@ impl Drop for WipingBytes {
 #[cfg(test)]
 thread_local! {
     /// Observe the bytes after wiping, while the allocation is still owned.
-    static WIPE_OBSERVED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static WIPE_OBSERVED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
