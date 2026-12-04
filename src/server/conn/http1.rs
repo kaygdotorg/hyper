@@ -81,6 +81,7 @@ pub struct Builder {
     h1_header_read_timeout: Dur,
     h1_writev: Option<bool>,
     max_buf_size: Option<usize>,
+    wipe_read_buffers: bool,
     pipeline_flush: bool,
     date_header: bool,
 }
@@ -253,6 +254,7 @@ impl Builder {
             h1_header_read_timeout: Dur::Default(Some(Duration::from_secs(30))),
             h1_writev: None,
             max_buf_size: None,
+            wipe_read_buffers: false,
             pipeline_flush: false,
             date_header: true,
         }
@@ -405,6 +407,17 @@ impl Builder {
         self
     }
 
+    /// Wipe HTTP/1 receive buffers when consumed, retired, or dropped.
+    ///
+    /// Header values and body frames can outlive the connection. Their shared
+    /// storage is erased when its final view is dropped. Copies made by
+    /// applications, parsed metadata types, and the underlying transport
+    /// remain the responsibility of those components.
+    pub fn wipe_read_buffers(&mut self, enabled: bool) -> &mut Self {
+        self.wipe_read_buffers = enabled;
+        self
+    }
+
     /// Set whether the `date` header should be included in HTTP responses.
     ///
     /// Note that including the `date` header is recommended by RFC 7231.
@@ -510,6 +523,9 @@ impl Builder {
             }
         }
         conn.set_flush_pipeline(self.pipeline_flush);
+        if self.wipe_read_buffers {
+            conn.enable_read_buffer_wiping();
+        }
         if let Some(max) = self.max_buf_size {
             conn.set_max_buf_size(max);
         }

@@ -103,6 +103,11 @@ where
         self.io.set_write_strategy_queue();
     }
 
+    /// Enable wiping for this connection's HTTP/1 receive storage.
+    pub(crate) fn enable_read_buffer_wiping(&mut self) {
+        self.io.enable_read_buffer_wiping();
+    }
+
     pub(crate) fn set_max_buf_size(&mut self, max: usize) {
         self.io.set_max_buf_size(max);
     }
@@ -247,6 +252,7 @@ where
                 h1_parser_config: self.state.h1_parser_config.clone(),
                 h1_max_headers: self.state.h1_max_headers,
                 h1_max_header_size: self.state.h1_max_header_size,
+                wipe_read_buffers: false,
                 preserve_header_case: self.state.preserve_header_case,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: self.state.preserve_header_order,

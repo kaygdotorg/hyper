@@ -1,3 +1,4 @@
+use super::read_buffer;
 use std::mem::MaybeUninit;
 
 #[cfg(feature = "client")]
@@ -222,7 +223,7 @@ impl Http1Transaction for Server {
             }
         };
 
-        let slice = buf.split_to(len).freeze();
+        let slice = read_buffer::take(buf, len, ctx.wipe_read_buffers);
         let uri = {
             let uri_bytes = slice.slice_ref(&slice[path_range]);
             // TODO(lucab): switch to `Uri::from_shared()` once public.
@@ -1075,7 +1076,7 @@ impl Http1Transaction for Client {
                             let reason = res.reason.expect("httparse completed");
                             // Only save the reason phrase if it isn't the canonical reason
                             if Some(reason) != status.canonical_reason() {
-                                Some(Bytes::copy_from_slice(reason.as_bytes()))
+                                Some(read_buffer::copy(reason.as_bytes(), ctx.wipe_read_buffers))
                             } else {
                                 None
                             }
@@ -1100,8 +1101,6 @@ impl Http1Transaction for Client {
                 }
             };
 
-            let mut slice = buf.split_to(len);
-
             if ctx
                 .h1_parser_config
                 .obsolete_multiline_headers_in_responses_are_allowed()
@@ -1109,11 +1108,11 @@ impl Http1Transaction for Client {
                 for header in &mut headers_indices[..headers_len] {
                     // SAFETY: array is valid up to `headers_len`
                     let header = unsafe { header.assume_init_mut() };
-                    Client::obs_fold_line(&mut slice, header);
+                    Client::obs_fold_line(&mut buf[..len], header, ctx.wipe_read_buffers);
                 }
             }
 
-            let slice = slice.freeze();
+            let slice = read_buffer::take(buf, len, ctx.wipe_read_buffers);
 
             let mut headers = ctx.cached_headers.take().unwrap_or_default();
 
@@ -1487,7 +1486,7 @@ impl Client {
         set_content_length(headers, len)
     }
 
-    fn obs_fold_line(all: &mut [u8], idx: &mut HeaderIndices) {
+    fn obs_fold_line(all: &mut [u8], idx: &mut HeaderIndices, wipe: bool) {
         // If the value has obs-folded text, then in-place shift the bytes out
         // of here.
         //
@@ -1537,13 +1536,17 @@ impl Client {
 
         // TODO(perf): we could do the moves in-place, but this is so uncommon
         // that it shouldn't matter.
-        let mut unfolded = trim_end(&buf[..first_nl]).to_vec();
+        let mut unfolded = Vec::with_capacity(buf.len());
+        unfolded.extend_from_slice(trim_end(&buf[..first_nl]));
         for line in buf[first_nl + 1..].split(|b| *b == b'\n') {
             unfolded.push(b' ');
             unfolded.extend_from_slice(trim(line));
         }
         buf[..unfolded.len()].copy_from_slice(&unfolded);
         idx.value.1 = idx.value.0 + unfolded.len();
+        if wipe {
+            zeroize::Zeroize::zeroize(&mut unfolded);
+        }
     }
 }
 
@@ -1725,6 +1728,7 @@ mod tests {
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                wipe_read_buffers: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: false,
@@ -1744,6 +1748,39 @@ mod tests {
         assert_eq!(method, Some(crate::Method::GET));
     }
 
+    /// Header values get a wiping owner without lending the staging allocation.
+    #[cfg(feature = "server")]
+    #[test]
+    fn wiping_header_value_does_not_share_mutable_receive_storage() {
+        let wire = b"POST / HTTP/1.1\r\nAuthorization: SYNTHETIC\r\nContent-Length: 4\r\n\r\nnext";
+        let mut raw = BytesMut::from(&wire[..]);
+        let allocation = raw.as_ptr_range();
+        let mut method = None;
+        let msg = Server::parse(
+            &mut raw,
+            ParseContext {
+                cached_headers: &mut None,
+                req_method: &mut method,
+                h1_parser_config: Default::default(),
+                h1_max_headers: None,
+                h1_max_header_size: None,
+                wipe_read_buffers: true,
+                preserve_header_case: false,
+                #[cfg(feature = "ffi")]
+                preserve_header_order: false,
+                h09_responses: false,
+                #[cfg(feature = "client")]
+                on_informational: &mut None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let value = msg.head.headers["Authorization"].as_bytes();
+        assert_eq!(value, b"SYNTHETIC");
+        assert!(!allocation.contains(&value.as_ptr()));
+        assert_eq!(&raw[..], b"next");
+    }
+
     #[test]
     fn test_parse_response() {
         let _ = pretty_env_logger::try_init();
@@ -1754,6 +1791,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1779,6 +1817,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1801,6 +1840,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1825,6 +1865,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1853,6 +1894,7 @@ mod tests {
             h1_parser_config,
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1878,6 +1920,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1907,6 +1950,7 @@ mod tests {
             h1_parser_config,
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1935,6 +1979,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1956,6 +2001,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: true,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1996,6 +2042,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2018,6 +2065,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2259,6 +2307,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2281,6 +2330,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2303,6 +2353,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2598,6 +2649,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2676,6 +2728,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2754,7 +2807,7 @@ mod tests {
                 name: (0, 0),
                 value: (0, buf.len()),
             };
-            Client::obs_fold_line(&mut buf, &mut idx);
+            Client::obs_fold_line(&mut buf, &mut idx, false);
             String::from_utf8(buf[idx.value.0..idx.value.1].to_vec()).unwrap()
         }
 
@@ -3157,6 +3210,7 @@ mod tests {
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                wipe_read_buffers: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: false,
@@ -3202,6 +3256,7 @@ mod tests {
                         h1_parser_config: Default::default(),
                         h1_max_headers: max_headers,
                         h1_max_header_size: None,
+                        wipe_read_buffers: false,
                         preserve_header_case: false,
                         #[cfg(feature = "ffi")]
                         preserve_header_order: false,
@@ -3227,6 +3282,7 @@ mod tests {
                         h1_parser_config: Default::default(),
                         h1_max_headers: max_headers,
                         h1_max_header_size: None,
+                        wipe_read_buffers: false,
                         preserve_header_case: false,
                         #[cfg(feature = "ffi")]
                         preserve_header_order: false,
@@ -3321,6 +3377,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: max_header_size,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -3357,6 +3414,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: max_header_size,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -3420,6 +3478,7 @@ mod tests {
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                wipe_read_buffers: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: false,
@@ -3504,6 +3563,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -3550,6 +3610,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,

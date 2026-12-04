@@ -17,6 +17,7 @@ mod decode;
 pub(crate) mod dispatch;
 mod encode;
 mod io;
+mod read_buffer;
 mod role;
 
 cfg_client! {
@@ -78,6 +79,7 @@ pub(crate) struct ParseContext<'ctx> {
     h1_parser_config: ParserConfig,
     h1_max_headers: Option<usize>,
     h1_max_header_size: Option<usize>,
+    wipe_read_buffers: bool,
     preserve_header_case: bool,
     #[cfg(feature = "ffi")]
     preserve_header_order: bool,

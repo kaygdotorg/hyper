@@ -1,3 +1,4 @@
+use super::read_buffer::ReadBuffer;
 use std::cmp;
 use std::fmt;
 use std::io::{self, IoSlice};
@@ -5,7 +6,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::rt::{Read, ReadBuf, Write};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+#[cfg(all(test, feature = "nightly"))]
+use bytes::BytesMut;
+use bytes::{Buf, BufMut, Bytes};
 use futures_core::ready;
 
 use super::{Http1Transaction, ParseContext, ParsedMessage};
@@ -34,7 +37,7 @@ pub(crate) struct Buffered<T, B> {
     io: T,
     partial_len: Option<usize>,
     read_blocked: bool,
-    read_buf: BytesMut,
+    read_buf: ReadBuffer,
     read_buf_strategy: ReadStrategy,
     write_buf: WriteBuf<B>,
 }
@@ -68,7 +71,7 @@ where
             io,
             partial_len: None,
             read_blocked: false,
-            read_buf: BytesMut::with_capacity(0),
+            read_buf: ReadBuffer::default(),
             read_buf_strategy: ReadStrategy::default(),
             write_buf,
         }
@@ -111,20 +114,24 @@ where
         self.write_buf.set_strategy(WriteStrategy::Queue);
     }
 
+    pub(super) fn enable_read_buffer_wiping(&mut self) {
+        self.read_buf.wipe = true;
+    }
+
     pub(crate) fn read_buf(&self) -> &[u8] {
-        self.read_buf.as_ref()
+        self.read_buf.bytes.as_ref()
     }
 
     #[cfg(test)]
     #[cfg(feature = "nightly")]
     pub(super) fn read_buf_mut(&mut self) -> &mut BytesMut {
-        &mut self.read_buf
+        &mut self.read_buf.bytes
     }
 
     /// Return the "allocated" available space, not the potential space
     /// that could be allocated in the future.
     fn read_buf_remaining_mut(&self) -> usize {
-        self.read_buf.capacity() - self.read_buf.len()
+        self.read_buf.bytes.capacity() - self.read_buf.bytes.len()
     }
 
     /// Return whether we can append to the headers buffer.
@@ -159,10 +166,10 @@ where
     }
 
     pub(crate) fn consume_leading_lines(&mut self) {
-        if !self.read_buf.is_empty() {
+        if !self.read_buf.bytes.is_empty() {
             let mut i = 0;
-            while i < self.read_buf.len() {
-                match self.read_buf[i] {
+            while i < self.read_buf.bytes.len() {
+                match self.read_buf.bytes[i] {
                     b'\r' | b'\n' => i += 1,
                     _ => break,
                 }
@@ -181,7 +188,7 @@ where
     {
         loop {
             if let Some(msg) = super::role::parse_headers::<S>(
-                &mut self.read_buf,
+                &mut self.read_buf.bytes,
                 self.partial_len,
                 ParseContext {
                     cached_headers: parse_ctx.cached_headers,
@@ -189,6 +196,7 @@ where
                     h1_parser_config: parse_ctx.h1_parser_config.clone(),
                     h1_max_headers: parse_ctx.h1_max_headers,
                     h1_max_header_size: parse_ctx.h1_max_header_size,
+                    wipe_read_buffers: self.read_buf.wipe,
                     preserve_header_case: parse_ctx.preserve_header_case,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: parse_ctx.preserve_header_order,
@@ -201,7 +209,7 @@ where
                 self.partial_len = None;
                 return Poll::Ready(Ok(msg));
             } else {
-                let curr_len = self.read_buf.len();
+                let curr_len = self.read_buf.bytes.len();
                 if let Some(max_header_size) = parse_ctx.h1_max_header_size {
                     if curr_len >= max_header_size {
                         debug!("max_header_size ({}) reached, closing", max_header_size);
@@ -236,7 +244,7 @@ where
             self.read_buf_strategy.next(),
             self.read_buf_strategy
                 .max()
-                .saturating_sub(self.read_buf.len()),
+                .saturating_sub(self.read_buf.bytes.len()),
         );
         if self.read_buf_remaining_mut() < next {
             self.read_buf.reserve(next);
@@ -244,7 +252,7 @@ where
 
         // SAFETY: ReadBuf and poll_read promise not to set any uninitialized
         // bytes onto `dst`.
-        let dst = unsafe { self.read_buf.chunk_mut().as_uninit_slice_mut() };
+        let dst = unsafe { self.read_buf.bytes.chunk_mut().as_uninit_slice_mut() };
         let mut buf = ReadBuf::uninit(dst);
         match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {
             Poll::Ready(Ok(())) => {
@@ -254,7 +262,7 @@ where
                 // uninitialized part of the buffer, so this is okay.
                 // @tokio pls give me back `poll_read_buf` thanks
                 unsafe {
-                    self.read_buf.advance_mut(n);
+                    self.read_buf.bytes.advance_mut(n);
                 }
                 self.read_buf_strategy.record(n);
                 Poll::Ready(Ok(n))
@@ -267,8 +275,9 @@ where
         }
     }
 
-    pub(crate) fn into_inner(self) -> (T, Bytes) {
-        (self.io, self.read_buf.freeze())
+    pub(crate) fn into_inner(mut self) -> (T, Bytes) {
+        let bytes = self.read_buf.take(self.read_buf.bytes.len());
+        (self.io, bytes)
     }
 
     pub(crate) fn is_read_blocked(&self) -> bool {
@@ -276,7 +285,7 @@ where
     }
 
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.flush_pipeline && !self.read_buf.is_empty() {
+        if self.flush_pipeline && !self.read_buf.bytes.is_empty() {
             Poll::Ready(Ok(()))
         } else if self.write_buf.remaining() == 0 {
             Pin::new(&mut self.io).poll_flush(cx)
@@ -350,6 +359,11 @@ impl<T: Unpin, B> Unpin for Buffered<T, B> {}
 
 // TODO: This trait is old... at least rename to PollBytes or something...
 pub(crate) trait MemRead {
+    /// Whether the decoder may move bytes into ordinary allocations.
+    fn wipe_read_buffers(&self) -> bool {
+        false
+    }
+
     fn read_mem(&mut self, cx: &mut Context<'_>, len: usize) -> Poll<io::Result<Bytes>>;
 
     /// Reads one byte, `None` on EOF.
@@ -363,22 +377,26 @@ where
     T: Read + Write + Unpin,
     B: Buf,
 {
+    fn wipe_read_buffers(&self) -> bool {
+        self.read_buf.wipe
+    }
+
     fn read_mem(&mut self, cx: &mut Context<'_>, len: usize) -> Poll<io::Result<Bytes>> {
-        if !self.read_buf.is_empty() {
-            let n = std::cmp::min(len, self.read_buf.len());
-            Poll::Ready(Ok(self.read_buf.split_to(n).freeze()))
+        if !self.read_buf.bytes.is_empty() {
+            let n = std::cmp::min(len, self.read_buf.bytes.len());
+            Poll::Ready(Ok(self.read_buf.take(n)))
         } else {
             let n = ready!(self.poll_read_from_io(cx))?;
-            Poll::Ready(Ok(self.read_buf.split_to(::std::cmp::min(len, n)).freeze()))
+            Poll::Ready(Ok(self.read_buf.take(::std::cmp::min(len, n))))
         }
     }
 
     // Skips the split/freeze (and its refcount traffic) of `read_mem` for chunk framing bytes.
     fn read_byte(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<u8>>> {
-        if self.read_buf.is_empty() && ready!(self.poll_read_from_io(cx))? == 0 {
+        if self.read_buf.bytes.is_empty() && ready!(self.poll_read_from_io(cx))? == 0 {
             return Poll::Ready(Ok(None));
         }
-        let b = self.read_buf[0];
+        let b = self.read_buf.bytes[0];
         self.read_buf.advance(1);
         Poll::Ready(Ok(Some(b)))
     }
@@ -722,6 +740,7 @@ mod tests {
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                wipe_read_buffers: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: false,
@@ -737,7 +756,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            buffered.read_buf,
+            buffered.read_buf.bytes,
             b"HTTP/1.1 200 OK\r\nServer: hyper\r\n"[..]
         );
     }
