@@ -80,6 +80,8 @@ pub(crate) struct ParseContext<'ctx> {
     h1_parser_config: ParserConfig,
     h1_max_headers: Option<usize>,
     h1_max_header_size: Option<usize>,
+    #[cfg(feature = "server")]
+    allowed_request_methods: Option<&'static [Method]>,
     wipe_read_buffers: bool,
     preserve_header_case: bool,
     #[cfg(feature = "ffi")]

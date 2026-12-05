@@ -12,6 +12,7 @@ use crate::rt::{Read, Write};
 use crate::upgrade::Upgraded;
 use bytes::Bytes;
 use futures_core::ready;
+use http::Method;
 use httparse::ParserConfig;
 
 use crate::body::{Body, Incoming as IncomingBody};
@@ -81,6 +82,7 @@ pub struct Builder {
     h1_header_read_timeout: Dur,
     h1_writev: Option<bool>,
     max_buf_size: Option<usize>,
+    allowed_request_methods: Option<&'static [Method]>,
     wipe_read_buffers: bool,
     #[cfg(feature = "http1-wiping")]
     wipe_write_buffers: bool,
@@ -256,6 +258,7 @@ impl Builder {
             h1_header_read_timeout: Dur::Default(Some(Duration::from_secs(30))),
             h1_writev: None,
             max_buf_size: None,
+            allowed_request_methods: None,
             wipe_read_buffers: false,
             #[cfg(feature = "http1-wiping")]
             wipe_write_buffers: false,
@@ -433,6 +436,14 @@ impl Builder {
         self
     }
 
+    /// Accept only the supplied HTTP request methods. By default all valid
+    /// methods are accepted. With a list, the parser compares the borrowed wire
+    /// token and copies the matching list entry into the parsed request.
+    pub fn allowed_request_methods(&mut self, methods: &'static [Method]) -> &mut Self {
+        self.allowed_request_methods = Some(methods);
+        self
+    }
+
     /// Set whether the `date` header should be included in HTTP responses.
     ///
     /// Note that including the `date` header is recommended by RFC 7231.
@@ -538,6 +549,7 @@ impl Builder {
             }
         }
         conn.set_flush_pipeline(self.pipeline_flush);
+        conn.set_allowed_request_methods(self.allowed_request_methods);
         #[cfg(feature = "http1-wiping")]
         if self.wipe_write_buffers {
             conn.enable_write_buffer_wiping();
