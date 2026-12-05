@@ -36,8 +36,13 @@ const AVERAGE_HEADER_SIZE: usize = 30; // totally scientific
 const MAX_URI_LEN: usize = (u16::MAX - 1) as usize;
 
 macro_rules! header_name {
-    ($bytes:expr) => {{
-        match HeaderName::from_bytes($bytes) {
+    ($bytes:expr, $wipe:expr) => {{
+        let name = if $wipe {
+            HeaderName::from_bytes_wiping($bytes)
+        } else {
+            HeaderName::from_bytes($bytes)
+        };
+        match name {
             Ok(name) => name,
             Err(e) => maybe_panic!(e),
         }
@@ -268,7 +273,7 @@ impl Http1Transaction for Server {
         for header in &headers_indices[..headers_len] {
             // SAFETY: array is valid up to `headers_len`
             let header = unsafe { header.assume_init_ref() };
-            let name = header_name!(&slice[header.name.0..header.name.1]);
+            let name = header_name!(&slice[header.name.0..header.name.1], ctx.wipe_read_buffers);
             let value = header_value!(slice.slice(header.value.0..header.value.1));
 
             match name {
@@ -1135,7 +1140,7 @@ impl Http1Transaction for Client {
             for header in &headers_indices[..headers_len] {
                 // SAFETY: array is valid up to `headers_len`
                 let header = unsafe { header.assume_init_ref() };
-                let name = header_name!(&slice[header.name.0..header.name.1]);
+                let name = header_name!(&slice[header.name.0..header.name.1], ctx.wipe_read_buffers);
                 let value = header_value!(slice.slice(header.value.0..header.value.1));
 
                 if let header::CONNECTION = name {

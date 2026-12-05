@@ -662,7 +662,11 @@ fn decode_trailers(buf: &mut ReadBuffer, count: usize) -> Result<HeaderMap, io::
     match res {
         Ok(httparse::Status::Complete((_, headers))) => {
             for header in headers {
-                let name = HeaderName::from_bytes(header.name.as_bytes());
+                let name = if buf.wipe {
+                    HeaderName::from_bytes_wiping(header.name.as_bytes())
+                } else {
+                    HeaderName::from_bytes(header.name.as_bytes())
+                };
                 let name = match name {
                     Ok(name) => name,
                     Err(_) => {
