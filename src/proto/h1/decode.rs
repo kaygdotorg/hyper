@@ -3,7 +3,9 @@ use std::fmt;
 use std::io;
 use std::task::{Context, Poll};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
+
+use super::read_buffer::{self, ReadBuffer};
 use futures_core::ready;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body::Frame;
@@ -42,7 +44,7 @@ enum Kind {
         state: ChunkedState,
         chunk_len: u64,
         extensions_cnt: u64,
-        trailers_buf: Option<BytesMut>,
+        trailers_buf: Option<ReadBuffer>,
         trailers_cnt: usize,
         h1_max_headers: Option<usize>,
         h1_max_header_size: Option<usize>,
@@ -281,7 +283,7 @@ macro_rules! put_u8 {
     ($trailers_buf:expr, $byte:expr, $limit:expr) => {
         $trailers_buf.put_u8($byte);
 
-        if $trailers_buf.len() >= $limit {
+        if $trailers_buf.bytes.len() >= $limit {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "chunk trailers bytes over limit",
@@ -294,7 +296,7 @@ struct StepArgs<'args> {
     chunk_size: &'args mut u64,
     chunk_buf: &'args mut Option<Bytes>,
     extensions_cnt: &'args mut u64,
-    trailers_buf: &'args mut Option<BytesMut>,
+    trailers_buf: &'args mut Option<ReadBuffer>,
     trailers_cnt: &'args mut usize,
     max_headers_cnt: usize,
     max_headers_bytes: usize,
@@ -537,7 +539,7 @@ impl ChunkedState {
     fn read_trailer<R: MemRead>(
         cx: &mut Context<'_>,
         rdr: &mut R,
-        trailers_buf: &mut Option<BytesMut>,
+        trailers_buf: &mut Option<ReadBuffer>,
         h1_max_header_size: usize,
     ) -> Poll<Result<ChunkedState, io::Error>> {
         trace!("read_trailer");
@@ -562,7 +564,7 @@ impl ChunkedState {
     fn read_trailer_lf<R: MemRead>(
         cx: &mut Context<'_>,
         rdr: &mut R,
-        trailers_buf: &mut Option<BytesMut>,
+        trailers_buf: &mut Option<ReadBuffer>,
         trailers_cnt: &mut usize,
         h1_max_headers: usize,
         h1_max_header_size: usize,
@@ -596,7 +598,7 @@ impl ChunkedState {
     fn read_end_cr<R: MemRead>(
         cx: &mut Context<'_>,
         rdr: &mut R,
-        trailers_buf: &mut Option<BytesMut>,
+        trailers_buf: &mut Option<ReadBuffer>,
         h1_max_header_size: usize,
     ) -> Poll<Result<ChunkedState, io::Error>> {
         let byte = byte!(rdr, cx);
@@ -615,7 +617,9 @@ impl ChunkedState {
                 match trailers_buf {
                     None => {
                         // 64 will fit a single Expires header without reallocating
-                        let mut buf = BytesMut::with_capacity(64);
+                        let mut buf = ReadBuffer::default();
+                        buf.wipe = rdr.wipe_read_buffers();
+                        buf.reserve(64);
                         buf.put_u8(byte);
                         *trailers_buf = Some(buf);
                     }
@@ -631,7 +635,7 @@ impl ChunkedState {
     fn read_end_lf<R: MemRead>(
         cx: &mut Context<'_>,
         rdr: &mut R,
-        trailers_buf: &mut Option<BytesMut>,
+        trailers_buf: &mut Option<ReadBuffer>,
         h1_max_header_size: usize,
     ) -> Poll<Result<ChunkedState, io::Error>> {
         let byte = byte!(rdr, cx);
@@ -651,33 +655,46 @@ impl ChunkedState {
 }
 
 // TODO: disallow Transfer-Encoding, Content-Length, Trailer, etc in trailers ??
-fn decode_trailers(buf: &mut BytesMut, count: usize) -> Result<HeaderMap, io::Error> {
+fn decode_trailers(buf: &mut ReadBuffer, count: usize) -> Result<HeaderMap, io::Error> {
     let mut trailers = HeaderMap::new();
     let mut headers = vec![httparse::EMPTY_HEADER; count];
-    let res = httparse::parse_headers(buf, &mut headers);
+    let res = httparse::parse_headers(&buf.bytes, &mut headers);
     match res {
         Ok(httparse::Status::Complete((_, headers))) => {
             for header in headers {
-                use std::convert::TryFrom;
-                let name = match HeaderName::try_from(header.name) {
+                let name = HeaderName::from_bytes(header.name.as_bytes());
+                let name = match name {
                     Ok(name) => name,
                     Err(_) => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            format!("Invalid header name: {header:?}"),
+                            if buf.wipe {
+                                "Invalid trailer header name".to_owned()
+                            } else {
+                                format!("Invalid header name: {header:?}")
+                            },
                         ));
                     }
                 };
 
-                let value = match HeaderValue::from_bytes(header.value) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("Invalid header value: {header:?}"),
-                        ));
-                    }
+                let value = if buf.wipe {
+                    HeaderValue::from_maybe_shared(read_buffer::copy(header.value, true))
+                } else {
+                    HeaderValue::from_bytes(header.value)
                 };
+                let value = match value {
+                        Ok(value) => value,
+                        Err(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                if buf.wipe {
+                                    "Invalid trailer header value".to_owned()
+                                } else {
+                                    format!("Invalid header value: {header:?}")
+                                },
+                            ));
+                        }
+                    };
 
                 trailers.append(name, value);
             }
@@ -707,6 +724,7 @@ impl StdError for IncompleteBody {}
 mod tests {
     use super::*;
     use crate::rt::{Read, ReadBuf};
+    use bytes::BytesMut;
     use std::pin::Pin;
     use std::time::Duration;
 
@@ -1256,7 +1274,14 @@ mod tests {
         buf.extend_from_slice(
             b"Expires: Wed, 21 Oct 2015 07:28:00 GMT\r\nX-Stream-Error: failed to decode\r\n\r\n",
         );
-        let headers = decode_trailers(&mut buf, 2).expect("decode_trailers");
+        let headers = decode_trailers(
+            &mut ReadBuffer {
+                bytes: buf,
+                wipe: false,
+            },
+            2,
+        )
+        .expect("decode_trailers");
         assert_eq!(headers.len(), 2);
         assert_eq!(
             headers.get("Expires").unwrap(),
@@ -1270,7 +1295,14 @@ mod tests {
         let mut buf = BytesMut::new();
         buf.extend_from_slice(b"X-Trace: first\r\nX-Trace: second\r\n\r\n");
 
-        let headers = decode_trailers(&mut buf, 2).expect("decode_trailers");
+        let headers = decode_trailers(
+            &mut ReadBuffer {
+                bytes: buf,
+                wipe: false,
+            },
+            2,
+        )
+        .expect("decode_trailers");
         let values = headers
             .get_all("X-Trace")
             .iter()

@@ -137,6 +137,9 @@ pub struct Builder {
     h1_preserve_header_order: bool,
     h1_read_buf_exact_size: Option<usize>,
     h1_max_buf_size: Option<usize>,
+    wipe_read_buffers: bool,
+    #[cfg(feature = "http1-wiping")]
+    wipe_write_buffers: bool,
 }
 
 /// Returns a handshake future over some IO.
@@ -358,6 +361,9 @@ impl Builder {
             #[cfg(feature = "ffi")]
             h1_preserve_header_order: false,
             h1_max_buf_size: None,
+            wipe_read_buffers: false,
+            #[cfg(feature = "http1-wiping")]
+            wipe_write_buffers: false,
         }
     }
 
@@ -562,6 +568,28 @@ impl Builder {
         self
     }
 
+    /// Wipe HTTP/1 receive buffers when consumed, retired, or dropped.
+    ///
+    /// Header values and body frames can outlive the connection. Their shared
+    /// storage is erased when its final view is dropped. Copies made by
+    /// applications, parsed metadata types, and the underlying transport
+    /// remain the responsibility of those components.
+    #[cfg(feature = "http1-wiping")]
+    pub fn wipe_read_buffers(&mut self, enabled: bool) -> &mut Self {
+        self.wipe_read_buffers = enabled;
+        self
+    }
+
+    /// Wipe the HTTP/1 staging buffer after use, before growth, and on drop.
+    ///
+    /// This covers serialized headers and trailers and any flattened body bytes.
+    /// Queued body storage and transport copies stay with their owners.
+    #[cfg(feature = "http1-wiping")]
+    pub fn wipe_write_buffers(&mut self, enabled: bool) -> &mut Self {
+        self.wipe_write_buffers = enabled;
+        self
+    }
+
     /// Constructs a connection with the configured options and IO.
     /// See [`client::conn`](crate::client::conn) for more.
     ///
@@ -619,6 +647,13 @@ impl Builder {
 
             if let Some(sz) = opts.h1_read_buf_exact_size {
                 conn.set_read_buf_exact_size(sz);
+            }
+            #[cfg(feature = "http1-wiping")]
+            if opts.wipe_write_buffers {
+                conn.enable_write_buffer_wiping();
+            }
+            if opts.wipe_read_buffers {
+                conn.enable_read_buffer_wiping();
             }
             if let Some(max) = opts.h1_max_buf_size {
                 conn.set_max_buf_size(max);

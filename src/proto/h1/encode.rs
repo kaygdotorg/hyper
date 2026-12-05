@@ -1,3 +1,4 @@
+use super::write_buffer::WriteBuffer;
 use std::collections::HashSet;
 use std::fmt;
 use std::io::IoSlice;
@@ -169,6 +170,7 @@ impl Encoder {
         &self,
         trailers: HeaderMap,
         title_case_headers: bool,
+        wipe: bool,
     ) -> Option<EncodedBuf<B>> {
         trace!("encoding trailers");
         match &self.kind {
@@ -195,7 +197,8 @@ impl Encoder {
                     }
                 }
 
-                let mut buf = Vec::new();
+                let mut buf = WriteBuffer::default();
+                buf.wipe = wipe;
                 if title_case_headers {
                     write_headers_title_case(&allowed_trailers, &mut buf);
                 } else {
@@ -207,7 +210,7 @@ impl Encoder {
                 }
 
                 Some(EncodedBuf {
-                    kind: BufKind::Trailers(b"0\r\n".chain(Bytes::from(buf)).chain(b"\r\n")),
+                    kind: BufKind::Trailers(b"0\r\n".chain(buf.into_bytes()).chain(b"\r\n")),
                 })
             }
             Kind::Chunked(None) => {
@@ -539,7 +542,7 @@ mod tests {
             ),
         ]);
 
-        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false).unwrap();
+        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false, false).unwrap();
 
         let mut dst = Vec::new();
         dst.put(buf1);
@@ -566,7 +569,7 @@ mod tests {
             ),
         ]);
 
-        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false).unwrap();
+        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false, false).unwrap();
 
         let mut dst = Vec::new();
         dst.put(buf1);
@@ -592,7 +595,7 @@ mod tests {
             HeaderValue::from_static("second"),
         );
 
-        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false).unwrap();
+        let buf1 = encoder.encode_trailers::<&[u8]>(headers, false, false).unwrap();
 
         let mut dst = Vec::new();
         dst.put(buf1);
@@ -612,13 +615,13 @@ mod tests {
         )]);
 
         assert!(encoder
-            .encode_trailers::<&[u8]>(headers.clone(), false)
+            .encode_trailers::<&[u8]>(headers.clone(), false, false)
             .is_none());
 
         let trailers = vec![];
         let encoder = encoder.into_chunked_with_trailing_fields(trailers);
 
-        assert!(encoder.encode_trailers::<&[u8]>(headers, false).is_none());
+        assert!(encoder.encode_trailers::<&[u8]>(headers, false, false).is_none());
     }
 
     #[test]
@@ -655,7 +658,7 @@ mod tests {
         headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("header data"));
         headers.insert(TE, HeaderValue::from_static("header data"));
 
-        assert!(encoder.encode_trailers::<&[u8]>(headers, true).is_none());
+        assert!(encoder.encode_trailers::<&[u8]>(headers, true, false).is_none());
     }
 
     #[test]
@@ -668,7 +671,7 @@ mod tests {
             HeaderName::from_static("chunky-trailer"),
             HeaderValue::from_static("header data"),
         )]);
-        let buf1 = encoder.encode_trailers::<&[u8]>(headers, true).unwrap();
+        let buf1 = encoder.encode_trailers::<&[u8]>(headers, true, false).unwrap();
 
         let mut dst = Vec::new();
         dst.put(buf1);
@@ -699,7 +702,7 @@ mod tests {
             HeaderValue::from_static("trailer value"),
         )]);
 
-        let buf = encoder.encode_trailers::<&[u8]>(headers, false).unwrap();
+        let buf = encoder.encode_trailers::<&[u8]>(headers, false, false).unwrap();
         let mut dst = Vec::new();
         dst.put(buf);
         assert_eq!(dst, b"0\r\nchunky-trailer: trailer value\r\n\r\n");

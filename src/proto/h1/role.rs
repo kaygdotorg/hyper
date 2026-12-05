@@ -1,3 +1,5 @@
+use super::read_buffer;
+use super::write_buffer::WriteBuffer;
 use std::mem::MaybeUninit;
 
 #[cfg(feature = "client")]
@@ -35,11 +37,9 @@ const MAX_URI_LEN: usize = (u16::MAX - 1) as usize;
 
 macro_rules! header_name {
     ($bytes:expr) => {{
-        {
-            match HeaderName::from_bytes($bytes) {
-                Ok(name) => name,
-                Err(e) => maybe_panic!(e),
-            }
+        match HeaderName::from_bytes($bytes) {
+            Ok(name) => name,
+            Err(e) => maybe_panic!(e),
         }
     }};
 }
@@ -119,7 +119,7 @@ fn is_complete_fast(bytes: &[u8], prev_len: usize) -> bool {
 
 pub(super) fn encode_headers<T>(
     enc: Encode<'_, T::Outgoing>,
-    dst: &mut Vec<u8>,
+    dst: &mut WriteBuffer,
 ) -> crate::Result<Encoder>
 where
     T: Http1Transaction,
@@ -190,8 +190,8 @@ impl Http1Transaction for Server {
                     if uri.len() > MAX_URI_LEN {
                         return Err(Parse::UriTooLong);
                     }
-                    method =
-                        Method::from_bytes(req.method.expect("httparse completed").as_bytes())?;
+                    let token = req.method.expect("httparse completed");
+                    method = Method::from_bytes(token.as_bytes())?;
                     path_range = Server::record_path_range(bytes, uri);
                     version = if req.version.expect("httparse completed") == 1 {
                         keep_alive = true;
@@ -203,7 +203,7 @@ impl Http1Transaction for Server {
                         Version::HTTP_10
                     };
 
-                    record_header_indices(bytes, req.headers, &mut headers_indices)?;
+                    record_header_indices(bytes, req.headers, &mut headers_indices, ctx.wipe_read_buffers)?;
                     headers_len = req.headers.len();
                 }
                 Ok(httparse::Status::Partial) => return Ok(None),
@@ -222,7 +222,7 @@ impl Http1Transaction for Server {
             }
         };
 
-        let slice = buf.split_to(len).freeze();
+        let slice = read_buffer::take(buf, len, ctx.wipe_read_buffers);
         let uri = {
             let uri_bytes = slice.slice_ref(&slice[path_range]);
             // TODO(lucab): switch to `Uri::from_shared()` once public.
@@ -387,7 +387,7 @@ impl Http1Transaction for Server {
         }))
     }
 
-    fn encode(mut msg: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> crate::Result<Encoder> {
+    fn encode(mut msg: Encode<'_, Self::Outgoing>, dst: &mut WriteBuffer) -> crate::Result<Encoder> {
         trace!(
             "Server::encode status={:?}, body={:?}, req_method={:?}",
             msg.head.subject,
@@ -553,7 +553,7 @@ impl Server {
 
     fn encode_headers_with_lower_case(
         msg: Encode<'_, StatusCode>,
-        dst: &mut Vec<u8>,
+        dst: &mut WriteBuffer,
         is_last: bool,
         orig_len: usize,
         wrote_len: bool,
@@ -564,7 +564,7 @@ impl Server {
             #[inline]
             fn write_full_header_line(
                 &mut self,
-                dst: &mut Vec<u8>,
+                dst: &mut WriteBuffer,
                 line: &str,
                 _: (HeaderName, &str),
             ) {
@@ -574,7 +574,7 @@ impl Server {
             #[inline]
             fn write_header_name_with_colon(
                 &mut self,
-                dst: &mut Vec<u8>,
+                dst: &mut WriteBuffer,
                 name_with_colon: &str,
                 _: HeaderName,
             ) {
@@ -582,7 +582,7 @@ impl Server {
             }
 
             #[inline]
-            fn write_header_name(&mut self, dst: &mut Vec<u8>, name: &HeaderName) {
+            fn write_header_name(&mut self, dst: &mut WriteBuffer, name: &HeaderName) {
                 extend(dst, name.as_str().as_bytes());
             }
         }
@@ -594,7 +594,7 @@ impl Server {
     #[inline(never)]
     fn encode_headers_with_original_case(
         msg: Encode<'_, StatusCode>,
-        dst: &mut Vec<u8>,
+        dst: &mut WriteBuffer,
         is_last: bool,
         orig_len: usize,
         wrote_len: bool,
@@ -610,7 +610,7 @@ impl Server {
             #[inline]
             fn write_full_header_line(
                 &mut self,
-                dst: &mut Vec<u8>,
+                dst: &mut WriteBuffer,
                 _: &str,
                 (name, rest): (HeaderName, &str),
             ) {
@@ -621,7 +621,7 @@ impl Server {
             #[inline]
             fn write_header_name_with_colon(
                 &mut self,
-                dst: &mut Vec<u8>,
+                dst: &mut WriteBuffer,
                 _: &str,
                 name: HeaderName,
             ) {
@@ -630,7 +630,7 @@ impl Server {
             }
 
             #[inline]
-            fn write_header_name(&mut self, dst: &mut Vec<u8>, name: &HeaderName) {
+            fn write_header_name(&mut self, dst: &mut WriteBuffer, name: &HeaderName) {
                 let Self {
                     map,
                     current,
@@ -664,7 +664,7 @@ impl Server {
     #[inline]
     fn encode_headers<W>(
         msg: Encode<'_, StatusCode>,
-        dst: &mut Vec<u8>,
+        dst: &mut WriteBuffer,
         mut is_last: bool,
         orig_len: usize,
         mut wrote_len: bool,
@@ -676,7 +676,7 @@ impl Server {
         // In some error cases, we don't know about the invalid message until already
         // pushing some bytes onto the `dst`. In those cases, we don't want to send
         // the half-pushed message, so rewind to before.
-        let rewind = |dst: &mut Vec<u8>| {
+        let rewind = |dst: &mut WriteBuffer| {
             dst.truncate(orig_len);
         };
 
@@ -988,7 +988,7 @@ impl Server {
         if !wrote_date && msg.date_header {
             dst.reserve(date::DATE_VALUE_LENGTH + 8);
             header_name_writer.write_header_name_with_colon(dst, "date: ", header::DATE);
-            date::extend(dst);
+            date::with_bytes(|date| dst.extend_from_slice(date));
             extend(dst, b"\r\n\r\n");
         } else {
             extend(dst, b"\r\n");
@@ -1017,17 +1017,17 @@ impl Server {
 trait HeaderNameWriter {
     fn write_full_header_line(
         &mut self,
-        dst: &mut Vec<u8>,
+        dst: &mut WriteBuffer,
         line: &str,
         name_value_pair: (HeaderName, &str),
     );
     fn write_header_name_with_colon(
         &mut self,
-        dst: &mut Vec<u8>,
+        dst: &mut WriteBuffer,
         name_with_colon: &str,
         name: HeaderName,
     );
-    fn write_header_name(&mut self, dst: &mut Vec<u8>, name: &HeaderName);
+    fn write_header_name(&mut self, dst: &mut WriteBuffer, name: &HeaderName);
 }
 
 #[cfg(feature = "client")]
@@ -1075,7 +1075,7 @@ impl Http1Transaction for Client {
                             let reason = res.reason.expect("httparse completed");
                             // Only save the reason phrase if it isn't the canonical reason
                             if Some(reason) != status.canonical_reason() {
-                                Some(Bytes::copy_from_slice(reason.as_bytes()))
+                                Some(read_buffer::copy(reason.as_bytes(), ctx.wipe_read_buffers))
                             } else {
                                 None
                             }
@@ -1086,7 +1086,7 @@ impl Http1Transaction for Client {
                         } else {
                             Version::HTTP_10
                         };
-                        record_header_indices(bytes, res.headers, &mut headers_indices)?;
+                        record_header_indices(bytes, res.headers, &mut headers_indices, ctx.wipe_read_buffers)?;
                         let headers_len = res.headers.len();
                         (len, status, reason, version, headers_len)
                     }
@@ -1100,8 +1100,6 @@ impl Http1Transaction for Client {
                 }
             };
 
-            let mut slice = buf.split_to(len);
-
             if ctx
                 .h1_parser_config
                 .obsolete_multiline_headers_in_responses_are_allowed()
@@ -1109,11 +1107,11 @@ impl Http1Transaction for Client {
                 for header in &mut headers_indices[..headers_len] {
                     // SAFETY: array is valid up to `headers_len`
                     let header = unsafe { header.assume_init_mut() };
-                    Client::obs_fold_line(&mut slice, header);
+                    Client::obs_fold_line(&mut buf[..len], header, ctx.wipe_read_buffers);
                 }
             }
 
-            let slice = slice.freeze();
+            let slice = read_buffer::take(buf, len, ctx.wipe_read_buffers);
 
             let mut headers = ctx.cached_headers.take().unwrap_or_default();
 
@@ -1222,7 +1220,7 @@ impl Http1Transaction for Client {
         }
     }
 
-    fn encode(msg: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> crate::Result<Encoder> {
+    fn encode(msg: Encode<'_, Self::Outgoing>, dst: &mut WriteBuffer) -> crate::Result<Encoder> {
         trace!(
             "Client::encode method={:?}, body={:?}",
             msg.head.subject.0,
@@ -1487,7 +1485,7 @@ impl Client {
         set_content_length(headers, len)
     }
 
-    fn obs_fold_line(all: &mut [u8], idx: &mut HeaderIndices) {
+    fn obs_fold_line(all: &mut [u8], idx: &mut HeaderIndices, wipe: bool) {
         // If the value has obs-folded text, then in-place shift the bytes out
         // of here.
         //
@@ -1537,13 +1535,17 @@ impl Client {
 
         // TODO(perf): we could do the moves in-place, but this is so uncommon
         // that it shouldn't matter.
-        let mut unfolded = trim_end(&buf[..first_nl]).to_vec();
+        let mut unfolded = Vec::with_capacity(buf.len());
+        unfolded.extend_from_slice(trim_end(&buf[..first_nl]));
         for line in buf[first_nl + 1..].split(|b| *b == b'\n') {
             unfolded.push(b' ');
             unfolded.extend_from_slice(trim(line));
         }
         buf[..unfolded.len()].copy_from_slice(&unfolded);
         idx.value.1 = idx.value.0 + unfolded.len();
+        if wipe {
+            read_buffer::erase(&mut unfolded);
+        }
     }
 }
 
@@ -1591,12 +1593,17 @@ fn record_header_indices(
     bytes: &[u8],
     headers: &[httparse::Header<'_>],
     indices: &mut [MaybeUninit<HeaderIndices>],
+    wipe: bool,
 ) -> Result<(), crate::error::Parse> {
     let bytes_ptr = bytes.as_ptr() as usize;
 
     for (header, indices) in headers.iter().zip(indices.iter_mut()) {
         if header.name.len() >= (1 << 16) {
-            debug!("header name larger than 64kb: {:?}", header.name);
+            if wipe {
+                debug!(length = header.name.len(), "header name larger than 64kb");
+            } else {
+                debug!("header name larger than 64kb: {:?}", header.name);
+            }
             return Err(crate::error::Parse::TooLarge);
         }
         let name_start = header.name.as_ptr() as usize - bytes_ptr;
@@ -1614,7 +1621,7 @@ fn record_header_indices(
 }
 
 // Write header names as title case. The header name is assumed to be ASCII.
-fn title_case(dst: &mut Vec<u8>, name: &[u8]) {
+fn title_case(dst: &mut WriteBuffer, name: &[u8]) {
     dst.reserve(name.len());
 
     // Ensure first character is uppercased
@@ -1628,7 +1635,7 @@ fn title_case(dst: &mut Vec<u8>, name: &[u8]) {
     }
 }
 
-pub(crate) fn write_headers_title_case(headers: &HeaderMap, dst: &mut Vec<u8>) {
+pub(crate) fn write_headers_title_case(headers: &HeaderMap, dst: &mut WriteBuffer) {
     for (name, value) in headers {
         title_case(dst, name.as_str().as_bytes());
         extend(dst, b": ");
@@ -1637,7 +1644,7 @@ pub(crate) fn write_headers_title_case(headers: &HeaderMap, dst: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn write_headers(headers: &HeaderMap, dst: &mut Vec<u8>) {
+pub(crate) fn write_headers(headers: &HeaderMap, dst: &mut WriteBuffer) {
     for (name, value) in headers {
         extend(dst, name.as_str().as_bytes());
         extend(dst, b": ");
@@ -1651,7 +1658,7 @@ pub(crate) fn write_headers(headers: &HeaderMap, dst: &mut Vec<u8>) {
 fn write_headers_original_case(
     headers: &HeaderMap,
     orig_case: &HeaderCaseMap,
-    dst: &mut Vec<u8>,
+    dst: &mut WriteBuffer,
     title_case_headers: bool,
 ) {
     // For each header name/value pair, there may be a value in the casemap
@@ -1684,7 +1691,7 @@ fn write_headers_original_case(
 }
 
 #[cfg(feature = "client")]
-struct FastWrite<'data>(&'data mut Vec<u8>);
+struct FastWrite<'data>(&'data mut WriteBuffer);
 
 #[cfg(feature = "client")]
 impl fmt::Write for FastWrite<'_> {
@@ -1701,7 +1708,7 @@ impl fmt::Write for FastWrite<'_> {
 }
 
 #[inline]
-fn extend(dst: &mut Vec<u8>, data: &[u8]) {
+fn extend(dst: &mut WriteBuffer, data: &[u8]) {
     dst.extend_from_slice(data);
 }
 
@@ -1725,6 +1732,7 @@ mod tests {
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                wipe_read_buffers: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: false,
@@ -1744,6 +1752,54 @@ mod tests {
         assert_eq!(method, Some(crate::Method::GET));
     }
 
+    /// The last URI or header view releases and erases the shared receive head.
+    #[cfg(all(feature = "server", feature = "http1-wiping"))]
+    #[test]
+    fn wiping_parsed_request_head_clears_at_last_metadata_release() {
+        let wire = b"POST http://synthetic.example/probe?synthetic HTTP/1.1\r\nAuthorization: SYNTHETIC\r\nContent-Length: 4\r\n\r\nnext";
+        let mut raw = BytesMut::from(&wire[..]);
+        let allocation = raw.as_ptr_range();
+        let mut method = None;
+        let msg = Server::parse(
+            &mut raw,
+            ParseContext {
+                cached_headers: &mut None,
+                req_method: &mut method,
+                h1_parser_config: Default::default(),
+                h1_max_headers: None,
+                h1_max_header_size: None,
+                wipe_read_buffers: true,
+                preserve_header_case: false,
+                #[cfg(feature = "ffi")]
+                preserve_header_order: false,
+                h09_responses: false,
+                #[cfg(feature = "client")]
+                on_informational: &mut None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let value = msg.head.headers["Authorization"].clone();
+        let uri = msg.head.subject.1.clone();
+        let authority = uri.authority().unwrap().clone();
+        assert_eq!(value.as_bytes(), b"SYNTHETIC");
+        assert!(!allocation.contains(&value.as_bytes().as_ptr()));
+        assert_eq!(uri.query(), Some("synthetic"));
+        assert_eq!(authority.as_str(), "synthetic.example");
+        assert_eq!(&raw[..], b"next");
+
+        read_buffer::WIPE_OBSERVED.with(|probe| {
+            probe.set(Some(false));
+            drop(msg);
+            drop(uri);
+            drop(value);
+            assert_eq!(probe.get(), Some(false));
+            // The request URI and the header value have the same wiping owner.
+            drop(authority);
+            assert_eq!(probe.replace(None), Some(true));
+        });
+    }
+
     #[test]
     fn test_parse_response() {
         let _ = pretty_env_logger::try_init();
@@ -1754,6 +1810,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1779,6 +1836,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1801,6 +1859,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1825,6 +1884,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1853,6 +1913,7 @@ mod tests {
             h1_parser_config,
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1878,6 +1939,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1907,6 +1969,7 @@ mod tests {
             h1_parser_config,
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1935,6 +1998,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: false,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1956,6 +2020,7 @@ mod tests {
             h1_parser_config: Default::default(),
             h1_max_headers: None,
             h1_max_header_size: None,
+            wipe_read_buffers: false,
             preserve_header_case: true,
             #[cfg(feature = "ffi")]
             preserve_header_order: false,
@@ -1996,6 +2061,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2018,6 +2084,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2259,6 +2326,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2281,6 +2349,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2303,6 +2372,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2598,6 +2668,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2676,6 +2747,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -2754,7 +2826,7 @@ mod tests {
                 name: (0, 0),
                 value: (0, buf.len()),
             };
-            Client::obs_fold_line(&mut buf, &mut idx);
+            Client::obs_fold_line(&mut buf, &mut idx, false);
             String::from_utf8(buf[idx.value.0..idx.value.1].to_vec()).unwrap()
         }
 
@@ -2790,7 +2862,7 @@ mod tests {
                         HeaderValue::from_static(transfer_encoding),
                     );
 
-                    let mut vec = Vec::new();
+                    let mut vec = WriteBuffer::default();
                     let encoder = Client::encode(
                         Encode {
                             head: &mut head,
@@ -2813,7 +2885,7 @@ mod tests {
                         "gzip, chunked"
                     };
                     assert_eq!(
-                        vec,
+                        &*vec,
                         format!("GET / HTTP/1.1\r\ntransfer-encoding: {expected_te}\r\n\r\n")
                             .as_bytes(),
                         "content-length: {values:?}, transfer-encoding: {transfer_encoding}"
@@ -2846,7 +2918,7 @@ mod tests {
                     .append("content-length", HeaderValue::from_static(value));
             }
 
-            let mut vec = Vec::new();
+            let mut vec = WriteBuffer::default();
             let encoder = Client::encode(
                 Encode {
                     head: &mut head,
@@ -2864,11 +2936,11 @@ mod tests {
 
             if values == ["10"] {
                 assert_eq!(encoder, Encoder::length(10));
-                assert_eq!(vec, b"POST / HTTP/1.1\r\ncontent-length: 10\r\n\r\n");
+                assert_eq!(&*vec, b"POST / HTTP/1.1\r\ncontent-length: 10\r\n\r\n");
             } else {
                 assert!(encoder.is_chunked());
                 assert_eq!(
-                    vec, b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n",
+                    &*vec, b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n",
                     "content-length: {values:?}"
                 );
             }
@@ -2887,7 +2959,7 @@ mod tests {
             .insert("content-type", HeaderValue::from_static("application/json"));
         head.headers.insert("*-*", HeaderValue::from_static("o_o"));
 
-        let mut vec = Vec::new();
+        let mut vec = WriteBuffer::default();
         Client::encode(
             Encode {
                 head: &mut head,
@@ -2903,7 +2975,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(vec, b"GET / HTTP/1.1\r\nContent-Length: 10\r\nContent-Type: application/json\r\n*-*: o_o\r\n\r\n".to_vec());
+        assert_eq!(&*vec, b"GET / HTTP/1.1\r\nContent-Length: 10\r\nContent-Type: application/json\r\n*-*: o_o\r\n\r\n");
     }
 
     #[test]
@@ -2921,7 +2993,7 @@ mod tests {
         orig_headers.insert(CONTENT_LENGTH, "CONTENT-LENGTH".into());
         head.extensions.insert(orig_headers);
 
-        let mut vec = Vec::new();
+        let mut vec = WriteBuffer::default();
         Client::encode(
             Encode {
                 head: &mut head,
@@ -2958,7 +3030,7 @@ mod tests {
         orig_headers.insert(CONTENT_LENGTH, "CONTENT-LENGTH".into());
         head.extensions.insert(orig_headers);
 
-        let mut vec = Vec::new();
+        let mut vec = WriteBuffer::default();
         Client::encode(
             Encode {
                 head: &mut head,
@@ -2986,7 +3058,7 @@ mod tests {
     fn test_server_encode_connect_method() {
         let mut head = MessageHead::default();
 
-        let mut vec = Vec::new();
+        let mut vec = WriteBuffer::default();
         let encoder = Server::encode(
             Encode {
                 head: &mut head,
@@ -3017,7 +3089,7 @@ mod tests {
         head.headers
             .insert("weird--header", HeaderValue::from_static(""));
 
-        let mut vec = Vec::new();
+        let mut vec = WriteBuffer::default();
         Server::encode(
             Encode {
                 head: &mut head,
@@ -3053,7 +3125,7 @@ mod tests {
         orig_headers.insert(CONTENT_LENGTH, "CONTENT-LENGTH".into());
         head.extensions.insert(orig_headers);
 
-        let mut vec = Vec::new();
+        let mut vec = WriteBuffer::default();
         Server::encode(
             Encode {
                 head: &mut head,
@@ -3089,7 +3161,7 @@ mod tests {
         orig_headers.insert(CONTENT_LENGTH, "CONTENT-LENGTH".into());
         head.extensions.insert(orig_headers);
 
-        let mut vec = Vec::new();
+        let mut vec = WriteBuffer::default();
         Server::encode(
             Encode {
                 head: &mut head,
@@ -3126,7 +3198,7 @@ mod tests {
         orig_headers.insert(CONTENT_LENGTH, "CONTENT-LENGTH".into());
         head.extensions.insert(orig_headers);
 
-        let mut vec = Vec::new();
+        let mut vec = WriteBuffer::default();
         Server::encode(
             Encode {
                 head: &mut head,
@@ -3143,7 +3215,7 @@ mod tests {
         let expected_response =
             b"HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 10\r\nContent-Type: application/json\r\n\r\n";
 
-        assert_eq!(&vec, &expected_response);
+        assert_eq!(&*vec, &expected_response[..]);
     }
 
     #[test]
@@ -3157,6 +3229,7 @@ mod tests {
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                wipe_read_buffers: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: false,
@@ -3202,6 +3275,7 @@ mod tests {
                         h1_parser_config: Default::default(),
                         h1_max_headers: max_headers,
                         h1_max_header_size: None,
+                        wipe_read_buffers: false,
                         preserve_header_case: false,
                         #[cfg(feature = "ffi")]
                         preserve_header_order: false,
@@ -3227,6 +3301,7 @@ mod tests {
                         h1_parser_config: Default::default(),
                         h1_max_headers: max_headers,
                         h1_max_header_size: None,
+                        wipe_read_buffers: false,
                         preserve_header_case: false,
                         #[cfg(feature = "ffi")]
                         preserve_header_order: false,
@@ -3321,6 +3396,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: max_header_size,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -3357,6 +3433,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: max_header_size,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -3420,6 +3497,7 @@ mod tests {
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
                 h1_max_header_size: None,
+                wipe_read_buffers: false,
                 preserve_header_case: false,
                 #[cfg(feature = "ffi")]
                 preserve_header_order: false,
@@ -3440,11 +3518,11 @@ mod tests {
         let mut orig_cases = HeaderCaseMap::default();
         orig_cases.insert(name, Bytes::from_static(b"X-EmptY"));
 
-        let mut dst = Vec::new();
+        let mut dst = WriteBuffer::default();
         super::write_headers_original_case(&headers, &orig_cases, &mut dst, false);
 
         assert_eq!(
-            dst, b"X-EmptY:\r\n",
+            &*dst, b"X-EmptY:\r\n",
             "there should be no space between the colon and CRLF"
         );
     }
@@ -3460,10 +3538,10 @@ mod tests {
         orig_cases.insert(name.clone(), Bytes::from_static(b"X-Empty"));
         orig_cases.append(name, Bytes::from_static(b"X-EMPTY"));
 
-        let mut dst = Vec::new();
+        let mut dst = WriteBuffer::default();
         super::write_headers_original_case(&headers, &orig_cases, &mut dst, false);
 
-        assert_eq!(dst, b"X-Empty: a\r\nX-EMPTY: b\r\n");
+        assert_eq!(&*dst, b"X-Empty: a\r\nX-EMPTY: b\r\n");
     }
 
     #[cfg(feature = "nightly")]
@@ -3504,6 +3582,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -3550,6 +3629,7 @@ mod tests {
                     h1_parser_config: Default::default(),
                     h1_max_headers: None,
                     h1_max_header_size: None,
+                    wipe_read_buffers: false,
                     preserve_header_case: false,
                     #[cfg(feature = "ffi")]
                     preserve_header_order: false,
@@ -3589,7 +3669,7 @@ mod tests {
         headers.insert("content-type", HeaderValue::from_static("application/json"));
 
         b.iter(|| {
-            let mut vec = Vec::new();
+            let mut vec = WriteBuffer::default();
             head.headers = headers.clone();
             Server::encode(
                 Encode {
@@ -3617,7 +3697,7 @@ mod tests {
         b.bytes = len as u64;
 
         let mut head = MessageHead::default();
-        let mut vec = Vec::with_capacity(128);
+        let mut vec = WriteBuffer::with_capacity(128);
 
         b.iter(|| {
             Server::encode(
@@ -3635,7 +3715,7 @@ mod tests {
             assert_eq!(vec.len(), len);
             ::test::black_box(&vec);
 
-            vec.clear();
+            vec.truncate(0);
         })
     }
 }

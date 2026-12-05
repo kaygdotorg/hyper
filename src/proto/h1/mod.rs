@@ -17,6 +17,8 @@ mod decode;
 pub(crate) mod dispatch;
 mod encode;
 mod io;
+mod read_buffer;
+mod write_buffer;
 mod role;
 
 cfg_client! {
@@ -33,7 +35,7 @@ pub(crate) trait Http1Transaction {
     #[cfg(feature = "tracing")]
     const LOG: &'static str;
     fn parse(bytes: &mut BytesMut, ctx: ParseContext<'_>) -> ParseResult<Self::Incoming>;
-    fn encode(enc: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> crate::Result<Encoder>;
+    fn encode(enc: Encode<'_, Self::Outgoing>, dst: &mut write_buffer::WriteBuffer) -> crate::Result<Encoder>;
 
     fn on_error(err: &crate::Error) -> Option<MessageHead<Self::Outgoing>>;
 
@@ -78,6 +80,7 @@ pub(crate) struct ParseContext<'ctx> {
     h1_parser_config: ParserConfig,
     h1_max_headers: Option<usize>,
     h1_max_header_size: Option<usize>,
+    wipe_read_buffers: bool,
     preserve_header_case: bool,
     #[cfg(feature = "ffi")]
     preserve_header_order: bool,

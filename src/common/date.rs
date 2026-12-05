@@ -11,10 +11,8 @@ use httpdate::HttpDate;
 pub(crate) const DATE_VALUE_LENGTH: usize = 29;
 
 #[cfg(feature = "http1")]
-pub(crate) fn extend(dst: &mut Vec<u8>) {
-    CACHED.with(|cache| {
-        dst.extend_from_slice(cache.borrow().buffer());
-    });
+pub(crate) fn with_bytes(f: impl FnOnce(&[u8])) {
+    CACHED.with(|cache| f(cache.borrow().buffer()));
 }
 
 #[cfg(feature = "http1")]
